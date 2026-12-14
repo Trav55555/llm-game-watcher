@@ -1,0 +1,13 @@
+[Unit]
+Description=Automatic Steam / FF14 Game Detector and AMD GPU VRAM Headroom Manager
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/llm-game-watcher
+Restart=on-failure
+RestartSec=5
+Nice=10
+
+[Install]
+WantedBy=default.target

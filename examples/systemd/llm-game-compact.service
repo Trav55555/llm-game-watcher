@@ -1,0 +1,15 @@
+[Unit]
+Description=Local LLM Compact GPU Mode (~6.9 GiB dGPU VRAM, 16K ctx)
+After=network-online.target
+Conflicts=qwen4-35b-a3b-vkopt.service bonsai-2.5-27b-vkopt.service llm-game-fallback.service
+
+[Service]
+Type=simple
+WorkingDirectory=%h/models
+Environment=GGML_VK_ALLOW_GRAPHICS_QUEUE=1
+Environment=GGML_VK_MAX_NODES_PER_SUBMIT=16384
+ExecStart=%h/.local/bin/llama-server -m Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf --alias qwen4-35b-a3b --host 127.0.0.1 --port 8086 --device Vulkan0 --split-mode none --fit off -ngl 99 -c 16384 -b 1024 -ub 512 -fa on -ctk q8_0 -ctv q8_0 --parallel 1 --spec-type draft-mtp --spec-draft-n-min 0 --spec-draft-n-max 2 --spec-draft-p-min 0 --jinja
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillSignal=SIGTERM

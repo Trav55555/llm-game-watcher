@@ -1,0 +1,14 @@
+[Unit]
+Description=Local LLM Gaming Fallback (iGPU Vulkan1, 0.00 GiB dGPU VRAM)
+After=network-online.target
+Conflicts=qwen4-35b-a3b-vkopt.service bonsai-2.5-27b-vkopt.service llm-game-compact.service
+
+[Service]
+Type=simple
+WorkingDirectory=%h/models
+ExecStart=%h/.local/bin/llama-server -m Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf --alias qwen4-35b-a3b --host 127.0.0.1 --port 8086 --device Vulkan1 --split-mode none --fit off -ngl 99 -c 8192 --parallel 1 -b 512 -ub 256 -fa on -ctk q8_0 -ctv q8_0 --jinja
+ExecStartPost=/bin/bash -c 'for i in $(seq 1 60); do curl -sf http://127.0.0.1:8086/health >/dev/null && break; sleep 0.5; done; curl -sf http://127.0.0.1:8086/v1/chat/completions -H "Content-Type: application/json" -d "{\"model\":\"qwen4-35b-a3b\",\"messages\":[{\"role\":\"user\",\"content\":\"OK\"}],\"max_tokens\":2,\"temperature\":0}" >/dev/null || true'
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillSignal=SIGTERM

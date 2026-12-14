@@ -1,0 +1,556 @@
+#!/usr/bin/env python3
+"""Automatic Steam / FF14 game detector and AMD GPU VRAM headroom manager for local llama-server units."""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import glob
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Deque, List, Optional, Tuple
+
+STATE_DIR = Path.home() / ".local" / "state" / "llm-mode"
+MANUAL_MODE_FILE = STATE_DIR / "manual_mode"
+WATCHER_STATUS_FILE = STATE_DIR / "watcher.json"
+
+LLM_PORT = os.environ.get("LLM_PORT", "8086")
+LLM_DRM_CARD = os.environ.get("LLM_DRM_CARD", "card1")
+CARD_DIR = Path(f"/sys/class/drm/{LLM_DRM_CARD}/device")
+SLOTS_URL = f"http://127.0.0.1:{LLM_PORT}/slots"
+HEALTH_URL = f"http://127.0.0.1:{LLM_PORT}/health"
+
+UNITS = {
+    "work": os.environ.get("LLM_WORK_UNIT", "qwen4-35b-a3b-vkopt.service"),
+    "light": os.environ.get("LLM_LIGHT_UNIT", "bonsai-2.5-27b-vkopt.service"),
+    "compact": os.environ.get("LLM_COMPACT_UNIT", "llm-game-compact.service"),
+    "game": os.environ.get("LLM_GAME_UNIT", "llm-game-fallback.service"),
+}
+
+POLL_INTERVAL_S = 2.0
+SETTLE_COMPACT_S = 45.0
+SETTLE_LIGHT_S = 90.0
+EXIT_DEBOUNCE_S = 15.0
+PROMO_COOLDOWN_S = 300.0
+DRAIN_GAME_START_S = 10.0
+DRAIN_DEMOTE_S = 5.0
+
+# Thresholds tuned for a 20 GiB discrete GPU (adjust if your card/model sizes differ):
+# - compact (~6.9 GiB) -> non_llm <= 9.0 GiB leaves >= 4.1 GiB free headroom
+# - light   (~10.5 GiB) -> non_llm <= 5.5 GiB leaves >= 4.0 GiB free headroom
+COMPACT_MAX_NON_LLM_GIB = 9.0
+COMPACT_MAX_BUSY_MEAN = 65.0
+COMPACT_MAX_BUSY_P90 = 80.0
+
+LIGHT_MAX_NON_LLM_GIB = 5.5
+LIGHT_MAX_BUSY_MEAN = 50.0
+LIGHT_MAX_BUSY_P90 = 65.0
+
+DEMOTE_MIN_FREE_GIB = 2.5
+DEMOTE_VRAM_CONSEC = 2        # 4s below 2.5 GiB free
+DEMOTE_BUSY_THRESH = 90.0
+DEMOTE_BUSY_CONSEC = 8        # 16s pinned >= 90% GPU
+
+IGNORED_COMMS = {
+    "python", "python3", "uv", "bash", "sh", "zsh", "dash", "fish",
+    "grep", "rg", "tail", "awk", "sed", "cat", "less", "vim", "nvim",
+    "bwrap", "srt-logger", "pv-adverb", "steam", "steamwebhelper",
+    "steam-runtime-launcher-service", "pressure-vessel-adverb",
+    "llm-game-watcher", "llm-mode",
+}
+
+FF14_EXES = {"ffxiv_dx11.exe", "ffxiv.exe"}
+WINE_LOADERS = {"wine", "wine64", "wine-preloader", "wine64-preloader", "proton"}
+REAPER_APPID_RE = re.compile(r"\bAppId=(\d+)\b")
+
+
+def _exe_basename(token: str) -> str:
+    return token.replace("\\", "/").rsplit("/", 1)[-1].lower()
+
+
+def classify_process(pid: int, comm: str, argv: List[str]) -> Optional[str]:
+    """Return a short human-readable game tag if this process is a Steam game or FF14, else None."""
+    if not argv and not comm:
+        return None
+    comm_l = comm.strip().lower()
+    argv0 = argv[0] if argv else ""
+    base0 = _exe_basename(argv0) if argv0 else comm_l
+
+    # 1. FF14 (native/XIVLauncher Flatpak/Steam Proton): match actual game executable
+    if comm_l in FF14_EXES or base0 in FF14_EXES:
+        return f"ff14:{base0 or comm_l}(pid={pid})"
+    if base0 in WINE_LOADERS or comm_l in WINE_LOADERS or base0.startswith("wine"):
+        for arg in argv[1:]:
+            if _exe_basename(arg) in FF14_EXES:
+                return f"ff14:{_exe_basename(arg)}(pid={pid})"
+
+    # Skip generic interpreters/helpers so external log watchers never trigger
+    if comm_l in IGNORED_COMMS or base0 in IGNORED_COMMS:
+        return None
+
+    # 2. Steam Linux launcher wrapper: reaper SteamLaunch AppId=<id>
+    if base0 == "reaper" or comm_l == "reaper":
+        joined = " ".join(argv)
+        if "SteamLaunch" in joined:
+            m = REAPER_APPID_RE.search(joined)
+            appid = m.group(1) if m else "unknown"
+            return f"steam:AppId={appid}(pid={pid})"
+
+    # 3. Proton waitforexitandrun fallback
+    if "waitforexitandrun" in argv:
+        for arg in argv:
+            if "/steamapps/common/" in arg:
+                game_dir = arg.split("/steamapps/common/", 1)[1].split("/", 1)[0]
+                return f"steam-proton:{game_dir}(pid={pid})"
+
+    # 4. Native Steam game whose executable itself lives in steamapps/common/
+    if "/steamapps/common/" in argv0:
+        if "steamlinuxruntime" not in argv0.lower() and "proton" not in base0:
+            game_dir = argv0.split("/steamapps/common/", 1)[1].split("/", 1)[0]
+            return f"steam-native:{game_dir}(pid={pid})"
+
+    # 5. Gamescope microcompositor
+    if comm_l == "gamescope" or base0 == "gamescope":
+        return f"gamescope(pid={pid})"
+
+    return None
+
+
+def detect_games() -> List[str]:
+    """Scan /proc for active Steam games or FF14 processes."""
+    found: List[str] = []
+    seen_tags = set()
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return found
+
+    for name in entries:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        try:
+            comm = Path(f"/proc/{pid}/comm").read_text(errors="replace").strip()
+            raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+        except OSError:
+            continue
+        argv = [a.decode("utf-8", "replace") for a in raw.split(b"\x00") if a]
+        tag = classify_process(pid, comm, argv)
+        if tag:
+            dedup = tag.split("(pid=")[0]
+            if dedup not in seen_tags:
+                seen_tags.add(dedup)
+                found.append(tag)
+    return sorted(found)
+
+
+def active_llm_mode() -> str:
+    for mode, unit in UNITS.items():
+        r = subprocess.run(
+            ["systemctl", "--user", "is-active", "--quiet", unit],
+            check=False,
+        )
+        if r.returncode == 0:
+            return mode
+    return "off"
+
+
+def active_llm_vram_gib(mode: str) -> float:
+    unit = UNITS.get(mode)
+    if not unit:
+        return 0.0
+    try:
+        out = subprocess.check_output(
+            ["systemctl", "--user", "show", "-p", "MainPID", "--value", unit],
+            text=True,
+            timeout=3,
+        ).strip()
+        pid = int(out)
+        if pid <= 1:
+            return 0.0
+    except Exception:
+        return 0.0
+    pv_kib = 0
+    for p in glob.glob(f"/proc/{pid}/fdinfo/*"):
+        try:
+            with open(p, encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if line.startswith("drm-memory-vram:"):
+                        parts = line.split()
+                        if len(parts) >= 2 and parts[1].isdigit():
+                            pv_kib = max(pv_kib, int(parts[1]))
+        except OSError:
+            continue
+    return pv_kib / (1024.0 * 1024.0)
+
+
+@dataclass
+class GpuSample:
+    ts: float
+    total_gib: float
+    used_gib: float
+    free_gib: float
+    llm_gib: float
+    non_llm_gib: float
+    busy_pct: float
+
+
+def read_gpu_sample(mode: str, now: Optional[float] = None) -> GpuSample:
+    ts = now if now is not None else time.monotonic()
+    try:
+        used = int((CARD_DIR / "mem_info_vram_used").read_text().strip()) / (1024.0 ** 3)
+        total = int((CARD_DIR / "mem_info_vram_total").read_text().strip()) / (1024.0 ** 3)
+        busy = float((CARD_DIR / "gpu_busy_percent").read_text().strip())
+    except OSError:
+        used, total, busy = 0.0, 19.98, 0.0
+    llm_gib = 0.0 if mode == "game" else active_llm_vram_gib(mode)
+    non_llm = max(0.0, used - llm_gib)
+    return GpuSample(
+        ts=ts,
+        total_gib=total,
+        used_gib=used,
+        free_gib=max(0.0, total - used),
+        llm_gib=llm_gib,
+        non_llm_gib=non_llm,
+        busy_pct=busy,
+    )
+
+
+def wait_for_drain(timeout_s: float) -> Tuple[bool, float]:
+    """Wait up to timeout_s for all llama-server /slots to become idle before switching."""
+    t0 = time.monotonic()
+    while True:
+        try:
+            with urllib.request.urlopen(SLOTS_URL, timeout=1.5) as resp:
+                slots = json.loads(resp.read())
+            busy = any(bool(s.get("is_processing")) for s in slots)
+            if not busy:
+                return True, time.monotonic() - t0
+        except Exception:
+            return True, time.monotonic() - t0
+        if time.monotonic() - t0 >= timeout_s:
+            return False, time.monotonic() - t0
+        time.sleep(0.4)
+
+
+def switch_mode(target_mode: str, drain_timeout_s: float, reason: str) -> None:
+    print(f"[llm-game-watcher] Transition -> {target_mode} ({reason})", flush=True)
+    drained, dt = wait_for_drain(drain_timeout_s)
+    if dt > 0.2:
+        status = "drained cleanly" if drained else f"drain timeout after {dt:.1f}s"
+        print(f"[llm-game-watcher] Slot drain: {status}", flush=True)
+
+    if target_mode == "off":
+        subprocess.run(["systemctl", "--user", "stop", *UNITS.values()], check=False)
+        return
+
+    target_unit = UNITS[target_mode]
+    other_units = [u for m, u in UNITS.items() if m != target_mode]
+    subprocess.run(["systemctl", "--user", "stop", *other_units], check=False)
+    subprocess.run(["systemctl", "--user", "start", target_unit], check=False)
+
+    for _ in range(90):
+        try:
+            with urllib.request.urlopen(HEALTH_URL, timeout=1.0) as resp:
+                if resp.status == 200:
+                    break
+        except Exception:
+            pass
+        time.sleep(0.5)
+
+
+def _percentile(vals: List[float], pct: float) -> float:
+    if not vals:
+        return 0.0
+    s = sorted(vals)
+    idx = min(len(s) - 1, max(0, int(round((pct / 100.0) * (len(s) - 1)))))
+    return s[idx]
+
+
+@dataclass
+class DecisionEngine:
+    game_started_at: Optional[float] = None
+    game_exited_at: Optional[float] = None
+    promo_cooldown_until: float = 0.0
+    low_vram_streak: int = 0
+    high_busy_streak: int = 0
+    samples: Deque[GpuSample] = field(default_factory=lambda: collections.deque(maxlen=40))
+
+    def _window(self, now: float, window_s: float) -> List[GpuSample]:
+        cutoff = now - window_s
+        return [s for s in self.samples if s.ts >= cutoff]
+
+    def step(
+        self,
+        now: float,
+        games: List[str],
+        current_mode: str,
+        sample: GpuSample,
+    ) -> Tuple[Optional[str], str]:
+        """Pure state transition function. Returns (target_mode_or_None, reason)."""
+        self.samples.append(sample)
+
+        if games:
+            self.game_exited_at = None
+            if self.game_started_at is None:
+                self.game_started_at = now
+                self.samples.clear()
+                self.samples.append(sample)
+                self.low_vram_streak = 0
+                self.high_busy_streak = 0
+
+            # 1. Immediately clear discrete GPU if full "work" model is running
+            if current_mode == "work":
+                return "game", f"game launched: {', '.join(games)}"
+
+            # 2. Protective demotion while running a GPU-resident smaller model alongside a game
+            if current_mode in ("compact", "light"):
+                if sample.free_gib < DEMOTE_MIN_FREE_GIB:
+                    self.low_vram_streak += 1
+                else:
+                    self.low_vram_streak = 0
+
+                if sample.busy_pct >= DEMOTE_BUSY_THRESH:
+                    self.high_busy_streak += 1
+                else:
+                    self.high_busy_streak = 0
+
+                if self.low_vram_streak >= DEMOTE_VRAM_CONSEC:
+                    self.low_vram_streak = 0
+                    self.high_busy_streak = 0
+                    self.promo_cooldown_until = now + PROMO_COOLDOWN_S
+                    if current_mode == "light" and sample.non_llm_gib <= COMPACT_MAX_NON_LLM_GIB:
+                        return "compact", f"VRAM pressure (free={sample.free_gib:.2f}GiB < {DEMOTE_MIN_FREE_GIB}GiB)"
+                    return "game", f"VRAM pressure (free={sample.free_gib:.2f}GiB < {DEMOTE_MIN_FREE_GIB}GiB)"
+
+                if self.high_busy_streak >= DEMOTE_BUSY_CONSEC:
+                    self.low_vram_streak = 0
+                    self.high_busy_streak = 0
+                    self.promo_cooldown_until = now + PROMO_COOLDOWN_S
+                    return "game", f"sustained GPU load ({sample.busy_pct:.0f}% >= {DEMOTE_BUSY_THRESH:.0f}%)"
+            else:
+                self.low_vram_streak = 0
+                self.high_busy_streak = 0
+
+            # 3. Headroom-based promotion while gaming (only after settle + cooldown)
+            elapsed = now - self.game_started_at
+            if now >= self.promo_cooldown_until:
+                if current_mode in ("game", "compact") and elapsed >= SETTLE_LIGHT_S:
+                    win60 = self._window(now, 60.0)
+                    if len(win60) >= 20:
+                        max_non_llm = max(s.non_llm_gib for s in win60)
+                        mean_busy = sum(s.busy_pct for s in win60) / len(win60)
+                        p90_busy = _percentile([s.busy_pct for s in win60], 90.0)
+                        if (
+                            max_non_llm <= LIGHT_MAX_NON_LLM_GIB
+                            and mean_busy <= LIGHT_MAX_BUSY_MEAN
+                            and p90_busy <= LIGHT_MAX_BUSY_P90
+                        ):
+                            return (
+                                "light",
+                                f"light game headroom (non_llm_max={max_non_llm:.2f}GiB, busy_mean={mean_busy:.0f}%, p90={p90_busy:.0f}%)",
+                            )
+
+                if current_mode == "game" and elapsed >= SETTLE_COMPACT_S:
+                    win45 = self._window(now, 45.0)
+                    if len(win45) >= 15:
+                        max_non_llm = max(s.non_llm_gib for s in win45)
+                        mean_busy = sum(s.busy_pct for s in win45) / len(win45)
+                        p90_busy = _percentile([s.busy_pct for s in win45], 90.0)
+                        if (
+                            max_non_llm <= COMPACT_MAX_NON_LLM_GIB
+                            and mean_busy <= COMPACT_MAX_BUSY_MEAN
+                            and p90_busy <= COMPACT_MAX_BUSY_P90
+                        ):
+                            return (
+                                "compact",
+                                f"game headroom fits compact (non_llm_max={max_non_llm:.2f}GiB, busy_mean={mean_busy:.0f}%, p90={p90_busy:.0f}%)",
+                            )
+
+            return None, "monitoring game"
+
+        # No games running
+        self.low_vram_streak = 0
+        self.high_busy_streak = 0
+        if self.game_started_at is not None or current_mode != "work":
+            if self.game_exited_at is None:
+                self.game_exited_at = now
+            if now - self.game_exited_at >= EXIT_DEBOUNCE_S:
+                self.game_started_at = None
+                self.game_exited_at = None
+                self.promo_cooldown_until = 0.0
+                if current_mode != "work":
+                    return "work", "no games running (exit debounce elapsed)"
+        return None, "idle"
+
+
+def read_manual_mode() -> Optional[str]:
+    try:
+        val = MANUAL_MODE_FILE.read_text().strip()
+        return val or None
+    except OSError:
+        return None
+
+
+def write_status(
+    manual: Optional[str],
+    mode: str,
+    games: List[str],
+    sample: GpuSample,
+    engine: DecisionEngine,
+    note: str,
+    now: float,
+) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    win = list(engine.samples)
+    busy_mean = round(sum(s.busy_pct for s in win) / len(win), 1) if win else sample.busy_pct
+    cooldown_left = max(0, int(engine.promo_cooldown_until - now))
+    payload = {
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "policy": f"manual:{manual}" if manual else "auto",
+        "active_mode": mode,
+        "games": games,
+        "card_total_gib": round(sample.total_gib, 2),
+        "card_used_gib": round(sample.used_gib, 2),
+        "card_free_gib": round(sample.free_gib, 2),
+        "llm_vram_gib": round(sample.llm_gib, 2),
+        "non_llm_vram_gib": round(sample.non_llm_gib, 2),
+        "gpu_busy_pct": round(sample.busy_pct, 1),
+        "gpu_busy_rolling_mean": busy_mean,
+        "promo_cooldown_s": cooldown_left,
+        "note": note,
+    }
+    tmp = WATCHER_STATUS_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, indent=2) + "\n")
+    tmp.replace(WATCHER_STATUS_FILE)
+
+
+def run_self_test() -> int:
+    assert classify_process(1, "python3", ["python3", "/opt/tools/log_tracker.py", "-l", "/var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/compatdata/12345/pfx/Player.log"]) is None
+    assert classify_process(2, "steamwebhelper", ["./steamwebhelper", "--user-data-dir=/var/app/com.valvesoftware.Steam/.local/share/Steam/config/htmlcache"]) is None
+    assert classify_process(3, "steam", ["/var/app/com.valvesoftware.Steam/.local/share/Steam/steamrt64/steam"]) is None
+    assert classify_process(4, "reaper", ["/usr/lib/Steam/ubuntu12_32/reaper", "SteamLaunch", "AppId=2141910", "--", "/bin/true"]) == "steam:AppId=2141910(pid=4)"
+    assert classify_process(5, "ffxiv_dx11.exe", ["Z:\\opt\\xlcore\\ffxiv\\game\\ffxiv_dx11.exe"]) == "ff14:ffxiv_dx11.exe(pid=5)"
+    assert classify_process(6, "wine64-preloader", ["wine64-preloader", "C:\\Program Files\\ffxiv_dx11.exe"]) == "ff14:ffxiv_dx11.exe(pid=6)"
+    assert classify_process(7, "SlayTheSpire", ["/var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common/SlayTheSpire/SlayTheSpire"]) == "steam-native:SlayTheSpire(pid=7)"
+
+    eng = DecisionEngine()
+    t = 100.0
+    s0 = GpuSample(t, 19.98, 17.5, 2.48, 14.6, 2.9, 20.0)
+    nxt, why = eng.step(t, ["ff14:ffxiv_dx11.exe(pid=5)"], "work", s0)
+    assert nxt == "game", f"expected game, got {nxt} ({why})"
+
+    for _ in range(30):
+        t += 2.0
+        nxt, _ = eng.step(t, ["ff14:ffxiv_dx11.exe(pid=5)"], "game", GpuSample(t, 19.98, 11.0, 8.98, 0.0, 11.0, 92.0))
+        assert nxt is None, f"heavy game should stay in game, got {nxt}"
+
+    eng2 = DecisionEngine()
+    t = 1000.0
+    nxt, _ = eng2.step(t, ["steam:AppId=2141910(pid=4)"], "work", GpuSample(t, 19.98, 17.5, 2.48, 14.6, 2.9, 25.0))
+    assert nxt == "game"
+    promoted = None
+    for _ in range(25):
+        t += 2.0
+        nxt, _ = eng2.step(t, ["steam:AppId=2141910(pid=4)"], "game", GpuSample(t, 19.98, 7.0, 12.98, 0.0, 7.0, 45.0))
+        if nxt:
+            promoted = nxt
+            break
+    assert promoted == "compact", f"expected compact promotion, got {promoted}"
+
+    t += 2.0
+    nxt, _ = eng2.step(t, ["steam:AppId=2141910(pid=4)"], "compact", GpuSample(t, 19.98, 17.8, 2.18, 6.8, 11.0, 70.0))
+    assert nxt is None
+    t += 2.0
+    nxt, _ = eng2.step(t, ["steam:AppId=2141910(pid=4)"], "compact", GpuSample(t, 19.98, 18.0, 1.98, 6.8, 11.2, 72.0))
+    assert nxt == "game", f"expected protective demotion to game, got {nxt}"
+    assert eng2.promo_cooldown_until > t + 250
+
+    restored = None
+    for i in range(10):
+        t += 2.0
+        nxt, _ = eng2.step(t, [], "game", GpuSample(t, 19.98, 2.5, 17.48, 0.0, 2.5, 5.0))
+        if i < 6:
+            assert nxt is None, f"restored too early at step {i}"
+        elif nxt:
+            restored = nxt
+            break
+    assert restored == "work", f"expected work restore after debounce, got {restored}"
+
+    print("llm-game-watcher self-test: ALL PASSED")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--check", action="store_true", help="Print detected games and current GPU metrics and exit")
+    ap.add_argument("--self-test", action="store_true", help="Run built-in detector and state-machine self-tests")
+    args = ap.parse_args()
+
+    if args.self_test:
+        return run_self_test()
+
+    if args.check:
+        mode = active_llm_mode()
+        games = detect_games()
+        sample = read_gpu_sample(mode)
+        print(json.dumps({
+            "policy": f"manual:{read_manual_mode()}" if read_manual_mode() else "auto",
+            "active_mode": mode,
+            "games": games,
+            "card_used_gib": round(sample.used_gib, 2),
+            "card_free_gib": round(sample.free_gib, 2),
+            "llm_vram_gib": round(sample.llm_gib, 2),
+            "non_llm_vram_gib": round(sample.non_llm_gib, 2),
+            "gpu_busy_pct": round(sample.busy_pct, 1),
+        }, indent=2))
+        return 0
+
+    stop_requested = False
+
+    def _handle_stop(_sig, _frame):
+        nonlocal stop_requested
+        stop_requested = True
+
+    signal.signal(signal.SIGTERM, _handle_stop)
+    signal.signal(signal.SIGINT, _handle_stop)
+
+    engine = DecisionEngine()
+    print(f"[llm-game-watcher] Started (card={LLM_DRM_CARD}, port={LLM_PORT})", flush=True)
+
+    while not stop_requested:
+        now = time.monotonic()
+        manual = read_manual_mode()
+        mode = active_llm_mode()
+        games = detect_games()
+        sample = read_gpu_sample(mode, now=now)
+
+        if manual:
+            note = f"manual override pinned to '{manual}' (run 'llm-mode auto' to resume)"
+            write_status(manual, mode, games, sample, engine, note, now)
+        else:
+            target, reason = engine.step(now, games, mode, sample)
+            write_status(None, mode, games, sample, engine, reason, now)
+            if target and target != mode:
+                drain_s = DRAIN_DEMOTE_S if (games and mode in ("compact", "light") and target == "game") else DRAIN_GAME_START_S
+                switch_mode(target, drain_timeout_s=drain_s, reason=reason)
+                new_mode = active_llm_mode()
+                new_sample = read_gpu_sample(new_mode, now=time.monotonic())
+                write_status(None, new_mode, games, new_sample, engine, f"switched: {reason}", time.monotonic())
+
+        time.sleep(POLL_INTERVAL_S)
+
+    print("[llm-game-watcher] Exiting cleanly", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,234 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+LLM_PORT="${LLM_PORT:-8086}"
+LLM_DRM_CARD="${LLM_DRM_CARD:-card1}"
+WORK_UNIT="${LLM_WORK_UNIT:-qwen4-35b-a3b-vkopt.service}"
+LIGHT_UNIT="${LLM_LIGHT_UNIT:-bonsai-2.5-27b-vkopt.service}"
+COMPACT_UNIT="${LLM_COMPACT_UNIT:-llm-game-compact.service}"
+GAME_UNIT="${LLM_GAME_UNIT:-llm-game-fallback.service}"
+WATCHER_UNIT="${LLM_WATCHER_UNIT:-llm-game-watcher.service}"
+ALL_UNITS=("$WORK_UNIT" "$LIGHT_UNIT" "$COMPACT_UNIT" "$GAME_UNIT")
+
+HEALTH_URL="http://127.0.0.1:${LLM_PORT}/health"
+SLOTS_URL="http://127.0.0.1:${LLM_PORT}/slots"
+MODELS_URL="http://127.0.0.1:${LLM_PORT}/v1/models"
+
+STATE_DIR="${HOME}/.local/state/llm-mode"
+MANUAL_FILE="${STATE_DIR}/manual_mode"
+WATCHER_JSON="${STATE_DIR}/watcher.json"
+
+usage() {
+  cat <<'EOF'
+Usage: llm-mode [status|auto|work|light|compact|game|off]
+
+Switch or inspect the local LLM server and automatic Steam/FF14 game watcher:
+  auto     Clear manual pin; let llm-game-watcher auto-pause for Steam/FF14 and scale by VRAM
+  work     Pin full daily-driver model on discrete GPU
+  light    Pin light-game model on discrete GPU
+  compact  Pin compact-game model on discrete GPU
+  game     Pin zero-dGPU-VRAM iGPU/CPU fallback (keeps endpoint alive while gaming)
+  off      Pin all local LLM services stopped (0 VRAM/RAM)
+  status   Show policy (auto/manual), watcher/game state, endpoint health, and GPU VRAM
+EOF
+}
+
+active_mode() {
+  if systemctl --user is-active --quiet "$WORK_UNIT"; then
+    echo "work ($WORK_UNIT)"
+  elif systemctl --user is-active --quiet "$LIGHT_UNIT"; then
+    echo "light ($LIGHT_UNIT)"
+  elif systemctl --user is-active --quiet "$COMPACT_UNIT"; then
+    echo "compact ($COMPACT_UNIT)"
+  elif systemctl --user is-active --quiet "$GAME_UNIT"; then
+    echo "game ($GAME_UNIT)"
+  else
+    echo "off (no LLM unit active)"
+  fi
+}
+
+drain_slots() {
+  local max_s="${1:-10}"
+  local tries=$((max_s * 2))
+  for _ in $(seq 1 "$tries"); do
+    local busy
+    busy="$(curl -sf --max-time 1 "$SLOTS_URL" 2>/dev/null | python3 -c '
+import json, sys
+try:
+    s = json.load(sys.stdin)
+    print("1" if any(x.get("is_processing") for x in s) else "0")
+except Exception:
+    print("0")
+' 2>/dev/null || echo "0")"
+    if [[ "$busy" == "0" ]]; then
+      return 0
+    fi
+    sleep 0.5
+  done
+}
+
+print_status() {
+  local mode policy watcher_state
+  mode="$(active_mode)"
+  if [[ -s "$MANUAL_FILE" ]]; then
+    policy="manual (pinned to $(cat "$MANUAL_FILE"); run 'llm-mode auto' to resume auto-switching)"
+  else
+    policy="auto"
+  fi
+  watcher_state="$(systemctl --user is-active "$WATCHER_UNIT" 2>/dev/null || echo "inactive")"
+
+  echo "Policy:   $policy"
+  echo "Watcher:  $watcher_state ($WATCHER_UNIT)"
+  echo "Mode:     $mode"
+
+  if curl -sf --max-time 2 "$HEALTH_URL" >/dev/null 2>&1; then
+    local model_info
+    model_info="$(curl -sf --max-time 2 "$MODELS_URL" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)["data"][0]
+    aliases = ",".join(d.get("aliases") or [d.get("id","?")])
+    mods = ",".join((d.get("architecture") or {}).get("input_modalities") or ["text"])
+    print(f"ok ({aliases} | modalities={mods})")
+except Exception:
+    print("ok")
+' 2>/dev/null || echo "ok")"
+    echo "Endpoint: http://127.0.0.1:${LLM_PORT} -> $model_info"
+  else
+    echo "Endpoint: http://127.0.0.1:${LLM_PORT} -> down"
+  fi
+
+  local card_dir="/sys/class/drm/${LLM_DRM_CARD}/device"
+  if [[ -r "${card_dir}/mem_info_vram_used" ]]; then
+    python3 - "$card_dir" <<'PY'
+import sys
+d = sys.argv[1]
+used = int(open(f"{d}/mem_info_vram_used").read()) / 1024**3
+tot = int(open(f"{d}/mem_info_vram_total").read()) / 1024**3
+busy = open(f"{d}/gpu_busy_percent").read().strip()
+print(f"GPU VRAM: {used:.2f} / {tot:.2f} GiB ({tot - used:.2f} GiB free) | busy={busy}%")
+PY
+  fi
+
+  if [[ -r "$WATCHER_JSON" ]]; then
+    python3 - "$WATCHER_JSON" <<'PY'
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+    games = ", ".join(d.get("games") or []) or "none"
+    print(f"Games:    {games} | non-LLM VRAM={d.get('non_llm_vram_gib', 0):.2f} GiB | rolling busy={d.get('gpu_busy_rolling_mean', 0):.1f}% | {d.get('note','')}")
+except Exception:
+    pass
+PY
+  fi
+
+  if command -v ollama >/dev/null 2>&1; then
+    local ol
+    ol="$(ollama ps 2>/dev/null | tail -n +2 | awk '{print $1}' | paste -sd, - || true)"
+    echo "Ollama:   ${ol:-idle}"
+  fi
+}
+
+wait_ready() {
+  local unit="$1"
+  local timeout_s="${2:-45}"
+  local tries=$((timeout_s * 2))
+  for _ in $(seq 1 "$tries"); do
+    if curl -sf --max-time 2 "$HEALTH_URL" >/dev/null 2>&1; then
+      return 0
+    fi
+    if ! systemctl --user is-active --quiet "$unit"; then
+      echo "ERROR: $unit failed to stay active. Recent logs:" >&2
+      journalctl --user -u "$unit" -n 20 --no-pager >&2
+      return 1
+    fi
+    sleep 0.5
+  done
+  echo "WARNING: $unit started, but $HEALTH_URL not ready after ${timeout_s}s." >&2
+  return 1
+}
+
+stop_ollama_gpu() {
+  if command -v ollama >/dev/null 2>&1; then
+    local m
+    for m in $(ollama ps 2>/dev/null | tail -n +2 | awk '{print $1}'); do
+      ollama stop "$m" >/dev/null 2>&1 || true
+    done
+  fi
+}
+
+pin_manual() {
+  mkdir -p "$STATE_DIR"
+  printf '%s\n' "$1" > "$MANUAL_FILE"
+}
+
+cmd="${1:-status}"
+case "$cmd" in
+  status)
+    print_status
+    ;;
+  auto)
+    rm -f "$MANUAL_FILE"
+    systemctl --user start "$WATCHER_UNIT" 2>/dev/null || true
+    echo "Auto mode enabled (llm-game-watcher will manage Steam/FF14 pause & GPU headroom)."
+    sleep 2
+    print_status
+    ;;
+  work)
+    pin_manual "work"
+    echo "Pinning WORK mode ($WORK_UNIT)..."
+    drain_slots 10
+    stop_ollama_gpu
+    systemctl --user stop "$LIGHT_UNIT" "$COMPACT_UNIT" "$GAME_UNIT" 2>/dev/null || true
+    systemctl --user start "$WORK_UNIT"
+    wait_ready "$WORK_UNIT" 45
+    print_status
+    ;;
+  light)
+    pin_manual "light"
+    echo "Pinning LIGHT mode ($LIGHT_UNIT)..."
+    drain_slots 10
+    stop_ollama_gpu
+    systemctl --user stop "$WORK_UNIT" "$COMPACT_UNIT" "$GAME_UNIT" 2>/dev/null || true
+    systemctl --user start "$LIGHT_UNIT"
+    wait_ready "$LIGHT_UNIT" 45
+    print_status
+    ;;
+  compact)
+    pin_manual "compact"
+    echo "Pinning COMPACT mode ($COMPACT_UNIT)..."
+    drain_slots 10
+    stop_ollama_gpu
+    systemctl --user stop "$WORK_UNIT" "$LIGHT_UNIT" "$GAME_UNIT" 2>/dev/null || true
+    systemctl --user start "$COMPACT_UNIT"
+    wait_ready "$COMPACT_UNIT" 45
+    print_status
+    ;;
+  game)
+    pin_manual "game"
+    echo "Pinning GAME mode ($GAME_UNIT; zero discrete GPU VRAM)..."
+    drain_slots 10
+    stop_ollama_gpu
+    systemctl --user stop "$WORK_UNIT" "$LIGHT_UNIT" "$COMPACT_UNIT" 2>/dev/null || true
+    systemctl --user start "$GAME_UNIT"
+    wait_ready "$GAME_UNIT" 60
+    print_status
+    ;;
+  off)
+    pin_manual "off"
+    echo "Pinning OFF mode (stopping all local LLM services)..."
+    drain_slots 10
+    stop_ollama_gpu
+    systemctl --user stop "${ALL_UNITS[@]}" 2>/dev/null || true
+    sleep 1
+    print_status
+    ;;
+  -h|--help|help)
+    usage
+    ;;
+  *)
+    echo "Unknown mode: $cmd" >&2
+    usage >&2
+    exit 2
+    ;;
+esac
